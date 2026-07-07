@@ -239,32 +239,59 @@ deepclaw uses Deepgram Aura-2 TTS with 80+ voices in 7 languages. Edit `voice_ag
 
 See `skills/deepclaw-voice/SKILL.md` for the complete voice list (80+ voices in 7 languages), or test voices at https://playground.deepgram.com/
 
-## Security Considerations
+## Security
 
-Be aware of these security considerations when using OpenClaw and deepclaw. Like the rest of OpenClaw, use at your own risk.
+deepclaw includes security hardening for production deployments:
 
-**1. LLM proxy endpoint has no authentication**
-- The `/v1/chat/completions` endpoint is unauthenticated
-- Anyone who discovers your ngrok URL can use your OpenClaw/Anthropic API credits
-- **Mitigation:** Keep your ngrok URL private. Consider using a fixed ngrok domain.
+### Authentication & Validation
 
-**2. No Twilio signature validation**
-- Incoming webhook requests are not verified as coming from Twilio
-- **Mitigation:** For production, add [Twilio request validation](https://www.twilio.com/docs/usage/security#validating-requests)
+**LLM Proxy Authentication (`LLM_PROXY_TOKEN`)**
+- The `/v1/chat/completions` endpoint requires a Bearer token in the Authorization header
+- Set `LLM_PROXY_TOKEN` in your `.env` file (generate with `openssl rand -base64 32`)
+- If not set, a random token is generated at startup and logged (ephemeral — lost on restart)
+- The token is automatically included in the Deepgram Voice Agent configuration
 
-**3. Credentials in `.env` file**
+**Twilio Signature Validation (`TWILIO_VALIDATE`)**
+- Validates incoming `/twilio/incoming` requests using HMAC-SHA1 signatures
+- Uses your existing `TWILIO_AUTH_TOKEN` environment variable
+- Enabled by default; set `TWILIO_VALIDATE=false` to disable (for local testing)
+- Correctly handles reverse proxy headers (`X-Forwarded-Proto`, `Host`)
+
+**Telnyx Signature Validation (`TELNYX_VALIDATE`)**
+- Validates incoming `/telnyx/webhook` requests using Ed25519 signatures
+- Requires `TELNYX_PUBLIC_KEY` from your Telnyx Mission Control Portal
+- Enabled by default; set `TELNYX_VALIDATE=false` to disable (for local testing)
+
+**WebSocket Per-Call Tokens**
+- `/twilio/incoming` and `/telnyx/webhook` generate single-use tokens embedded in the stream URL
+- `/twilio/media` and `/telnyx/media` WebSocket endpoints validate and consume the token
+- Tokens expire after 5 minutes and can only be used once
+- Connections without valid tokens are rejected with code 1008 (policy violation)
+
+### Environment Variables
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `LLM_PROXY_TOKEN` | Recommended | Bearer token for LLM proxy auth. Auto-generated if unset. |
+| `TWILIO_VALIDATE` | No | Set to `false` to skip Twilio signature validation. Default: `true` |
+| `TELNYX_VALIDATE` | No | Set to `false` to skip Telnyx signature validation. Default: `true` |
+| `TELNYX_PUBLIC_KEY` | For Telnyx | Ed25519 public key from Telnyx Mission Control (base64). |
+
+### Best Practices
+
+**Credentials in `.env` file**
 - API keys and tokens are stored in plaintext
 - **Mitigation:** The file is gitignored. Set restrictive permissions: `chmod 600 .env`
 
-**4. ngrok exposes your local machine**
+**ngrok exposes your local machine**
 - Your server is accessible from the internet while running
 - **Mitigation:** Only run when needed. Use ngrok's IP allowlist on paid plans.
 
-**For production deployments**, consider:
-- Adding Twilio signature validation
-- Running behind a reverse proxy with rate limiting
-- Using a dedicated server instead of ngrok
-- Implementing proper authentication on the LLM proxy
+**For production deployments:**
+- Always set `LLM_PROXY_TOKEN` to a persistent value
+- Keep signature validation enabled (`TWILIO_VALIDATE=true`, `TELNYX_VALIDATE=true`)
+- Run behind a reverse proxy with rate limiting
+- Use a dedicated server instead of ngrok
 
 ## Known Limitations
 
