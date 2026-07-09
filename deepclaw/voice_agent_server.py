@@ -344,7 +344,9 @@ def get_agent_config(public_url: str) -> dict:
 TWIML_TEMPLATE = """<?xml version="1.0" encoding="UTF-8"?>
 <Response>
     <Connect>
-        <Stream url="wss://{host}/twilio/media?token={token}" />
+        <Stream url="wss://{host}/twilio/media">
+            <Parameter name="token" value="{token}" />
+        </Stream>
     </Connect>
 </Response>"""
 
@@ -369,15 +371,14 @@ async def twilio_incoming(request: Request):
 
 @app.websocket("/twilio/media")
 async def twilio_media_websocket(websocket: WebSocket):
-    """Bridge Twilio media stream to Deepgram Voice Agent API."""
-    token = websocket.query_params.get("token")
-    if not validate_and_consume_ws_token(token):
-        logger.warning("Twilio WebSocket: invalid or missing token")
-        # Reject before accepting - returns 403 Forbidden
-        await websocket.close(code=1008, reason="Policy violation: invalid token")
-        return
+    """Bridge Twilio media stream to Deepgram Voice Agent API.
+    
+    Token validation happens after accepting the WebSocket because Twilio
+    passes custom parameters in the 'start' message, not in query params.
+    (Twilio strips query params from Stream URLs per their docs.)
+    """
     await websocket.accept()
-    logger.info("Twilio WebSocket connected (token validated)")
+    logger.info("Twilio WebSocket accepted, awaiting start message for token validation")
 
     stream_sid: str | None = None
     session_key: str | None = None
@@ -387,6 +388,7 @@ async def twilio_media_websocket(websocket: WebSocket):
     prewarm_task = None
     audio_buffer = bytearray()
     BUFFER_SIZE = 20 * 160
+    token_validated = False
 
     async def send_to_deepgram():
         nonlocal audio_buffer
@@ -435,14 +437,26 @@ async def twilio_media_websocket(websocket: WebSocket):
                 break
 
     try:
-        deepgram_ws = await websockets.connect(DEEPGRAM_AGENT_URL, additional_headers={"Authorization": f"Token {DEEPGRAM_API_KEY}"})
-        logger.info("Connected to Deepgram Voice Agent API")
+        # Wait for start message and validate token before connecting to Deepgram
         while True:
             message = await websocket.receive_json()
             event = message.get("event")
             if event == "connected":
                 logger.info("Twilio media stream connected")
             elif event == "start":
+                # Extract token from customParameters (Twilio doesn't support query params on Stream URLs)
+                start_data = message.get("start", {})
+                custom_params = start_data.get("customParameters", {})
+                token = custom_params.get("token")
+                
+                if not validate_and_consume_ws_token(token):
+                    logger.warning("Twilio WebSocket: invalid or missing token in start message")
+                    await websocket.close(code=1008, reason="Policy violation: invalid token")
+                    return
+                
+                token_validated = True
+                logger.info("Twilio WebSocket token validated from start message")
+                
                 stream_sid = message.get("streamSid")
                 host = websocket.headers.get("host", "localhost:8000")
                 public_url = f"https://{host}"
@@ -451,13 +465,18 @@ async def twilio_media_websocket(websocket: WebSocket):
                 _active_sessions[public_url] = session_key
                 _active_sessions["_current"] = session_key
                 logger.info(f"Session key: {session_key}")
-                prewarm_task = asyncio.create_task(prewarm_openclaw_session(session_key))
-                config = get_agent_config(public_url)
-                await deepgram_ws.send(json.dumps(config))
-                logger.info("Sent agent config")
-                sender_task = asyncio.create_task(send_to_deepgram())
-                receiver_task = asyncio.create_task(receive_from_deepgram())
                 break
+        
+        # Only connect to Deepgram after token validation
+        deepgram_ws = await websockets.connect(DEEPGRAM_AGENT_URL, additional_headers={"Authorization": f"Token {DEEPGRAM_API_KEY}"})
+        logger.info("Connected to Deepgram Voice Agent API")
+        
+        prewarm_task = asyncio.create_task(prewarm_openclaw_session(session_key))
+        config = get_agent_config(public_url)
+        await deepgram_ws.send(json.dumps(config))
+        logger.info("Sent agent config")
+        sender_task = asyncio.create_task(send_to_deepgram())
+        receiver_task = asyncio.create_task(receive_from_deepgram())
         while True:
             message = await websocket.receive_json()
             event = message.get("event")
